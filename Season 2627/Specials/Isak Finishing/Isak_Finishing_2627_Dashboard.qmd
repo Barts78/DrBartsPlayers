@@ -1,0 +1,921 @@
+---
+title: "Alexander Isak - Premier League Finishing Drought 2627"
+author: "Dr Phil Barter"
+format:
+  dashboard:
+      scrolling: true
+      logo: https://anfieldindex.com/wp-content/uploads/2016/09/AI-Under-Pressure.png
+      nav-buttons:
+                  - icon: github
+                    href: https://github.com/Barts78
+                  - icon: linkedin
+                    href: https://www.linkedin.com/in/phil-barter-55500122/
+                  - icon: twitter
+                    href: https://twitter.com/Barts78
+                  - icon: bluesky
+                    href: https://bsky.app/profile/barts78.bsky.social
+      theme:
+        - Lux
+        - Matchdash_UP_v2.scss
+      type: default
+      include-in-header:
+        text: |
+          <style>
+          .method-card .card-body {
+            background-color: #FFFFFF !important; color: #1A1A1A !important; }
+          .method-card .card-body p, .method-card .card-body li,
+          .method-card .card-body strong, .method-card .card-body code {
+            color: #1A1A1A !important; }
+          .card-body:has(.plain-english), .cell-output-display:has(.plain-english) {
+            background-color: #FFFAFA !important; }
+          .plain-english, .plain-english p, .plain-english b:not([style]) {
+            color: #1A1A1A !important; }
+          </style>
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+#| include: false
+
+suppressPackageStartupMessages({
+  library(tidyverse)
+  library(ggsoccer)
+  library(ggtext)
+  library(ggrepel)
+  library(gt)
+  library(gtExtras)
+  library(patchwork)
+  library(ggh4x)
+})
+
+# ---- settings -------------------------------------------------------------------------
+Player      <- "Alexander Isak"
+Player_Team <- "Liverpool"
+GameName    <- "AllComp_LFC_Games_2627"
+dataDir     <- "~/Documents/Dropbox files/AI LFC data/Data Sets/WhoScored/Databases/"
+Season_Name <- "2026/27"
+# competitions included (WhoScored Competition codes: "EPL", "CL", "LC"); the drought
+# runs from his last goal in these competitions. Use c("EPL", "CL", "LC") for all.
+Shot_Comps <- c("EPL")
+Comp_Label <- if (identical(Shot_Comps, "EPL")) "Premier League" else "all competitions"
+# the drought starts after his last goal by default; set a date ("2026-11-25") to
+# start it after the last goal on or before that date instead
+Drought_After <- NULL
+Runs <- 10000          # Monte Carlo runs (same as the match dashboards)
+Seed <- 1111
+Blend_Weight <- 0.6    # xGOT weight in the blend model (as the match dashboards)
+
+Color_Player <- "#C8102E"
+# pre-drought = Liverpool red, drought = ice blue (he has gone cold)
+Color_Before <- "#C8102E"
+Color_Drought <- "#5DBBE8"
+Color_Drought_Dark <- "#1F6FA3"   # darker ice blue for lines and text
+period_cols <- c(`Before drought` = Color_Before, Drought = Color_Drought)
+# facets split by period get a red strip and an ice-blue strip
+facet_period <- function() ggh4x::facet_wrap2(~Period, strip = ggh4x::strip_themed(
+  background_x = ggh4x::elem_list_rect(fill = unname(period_cols), colour = "black"),
+  text_x = ggh4x::elem_list_text(colour = c("white", "black"), face = "bold", size = 8)))
+
+# ---- data -----------------------------------------------------------------------------
+parquetName <- file.path(path.expand(dataDir), paste0(GameName, ".parquet"))
+SeasonDB <- as.data.frame(arrow::read_parquet(parquetName))
+# the same fixture can be played twice (league and cup), so games are keyed on name + date
+SeasonDB$game_key <- paste(SeasonDB$game_name, SeasonDB$Game_date)
+qcols <- grep("^qualifiers_[0-9]+_type_displayName$", names(SeasonDB), value = TRUE)
+
+has_q <- function(df, q) {
+  if (!length(qcols)) return(rep(FALSE, nrow(df)))
+  Reduce(`|`, lapply(qcols, function(cl) coalesce(df[[cl]] == q, FALSE)))
+}
+
+game_dates <- SeasonDB %>%
+  filter(TeamName == Player_Team) %>%
+  distinct(game_key, game_name, Game_date, Competition) %>%
+  mutate(date = as.Date(Game_date, format = "%d-%m-%Y")) %>%
+  group_by(game_key, Competition) %>% summarise(date = min(date), .groups = "drop")
+
+# ---- the player's shots ---------------------------------------------------------------
+shots <- SeasonDB %>%
+  filter(playerId == Player, TeamName == Player_Team, coalesce(TotalShots, 0) == 1,
+         coalesce(Own_Goals, 0) == 0)
+
+shots <- shots %>%
+  mutate(
+    Body = case_when(has_q(., "Head") ~ "Header",
+                     has_q(., "LeftFoot") ~ "Left foot",
+                     has_q(., "RightFoot") ~ "Right foot",
+                     TRUE ~ "Other"),
+    Pattern = case_when(has_q(., "Penalty") ~ "Penalty",
+                        has_q(., "DirectFreekick") ~ "Direct free kick",
+                        has_q(., "FromCorner") ~ "Corner",
+                        has_q(., "ThrowinSetPiece") ~ "Throw-in",
+                        has_q(., "SetPiece") ~ "Set piece",
+                        has_q(., "FastBreak") ~ "Fast break",
+                        TRUE ~ "Open play"),
+    BigChance = has_q(., "BigChance"),
+    FirstTouch = has_q(., "FirstTouch"),
+    Blocked = has_q(., "Blocked"),
+    Assisted = has_q(., "Assisted"),
+    Zone = case_when(has_q(., "SmallBoxCentre") | has_q(., "SmallBoxLeft") | has_q(., "SmallBoxRight") ~ "Six-yard box",
+                     has_q(., "BoxCentre") ~ "Box centre",
+                     has_q(., "BoxLeft") | has_q(., "BoxRight") ~ "Box wide",
+                     TRUE ~ "Outside box"),
+    Placement = case_when(
+      has_q(., "LowLeft") ~ "Low left", has_q(., "LowCentre") ~ "Low centre", has_q(., "LowRight") ~ "Low right",
+      has_q(., "HighLeft") ~ "High left", has_q(., "HighCentre") ~ "High centre", has_q(., "HighRight") ~ "High right",
+      TRUE ~ NA_character_),
+    Goal = coalesce(Goals, 0) == 1 | type == "Goal",
+    OnTarget = Goal | (coalesce(OTShots, 0) == 1 & !Blocked),
+    Outcome = case_when(Goal ~ "Goal",
+                        Blocked ~ "Blocked",
+                        type == "SavedShot" ~ "Saved",
+                        type == "ShotOnPost" ~ "Woodwork",
+                        TRUE ~ "Off target"),
+    xG = coalesce(as.numeric(xG), 0),
+    xGOT = ifelse(OnTarget, coalesce(as.numeric(xGOT), 0), 0)
+  ) %>%
+  left_join(game_dates %>% select(game_key, date, Competition_g = Competition), by = "game_key") %>%
+  filter(Competition_g %in% Shot_Comps) %>%
+  arrange(date, period, expandedMinute, second, eventId) %>%
+  mutate(shot_no = row_number())
+
+# ---- who created each chance (the pass named in relatedEventId) ------------------------
+creator_rows <- SeasonDB %>%
+  filter(TeamName == Player_Team) %>%
+  semi_join(shots %>% filter(!is.na(relatedEventId)) %>% select(game_key, eventId = relatedEventId),
+            by = c("game_key", "eventId"))
+q_val <- function(df, q) {
+  out <- rep(NA_real_, nrow(df))
+  for (i in seq_along(qcols)) {
+    vcol <- sub("_type_displayName$", "_value", qcols[i])
+    if (!vcol %in% names(df)) next
+    hit <- coalesce(df[[qcols[i]]] == q, FALSE) & is.na(out)
+    out[hit] <- suppressWarnings(as.numeric(df[[vcol]][hit]))
+  }
+  out
+}
+creator_rows <- creator_rows %>%
+  mutate(Pass_Type = case_when(has_q(., "CornerTaken") ~ "Corner",
+                               has_q(., "FreekickTaken") ~ "Free kick",
+                               has_q(., "ThrowIn") ~ "Throw-in",
+                               has_q(., "Cross") ~ "Cross",
+                               has_q(., "ThroughBall") ~ "Through ball",
+                               has_q(., "HeadPass") ~ "Headed pass",
+                               x >= 83 & y >= 21.1 & y <= 78.9 ~ "Pass in box",
+                               TRUE ~ "Other pass"),
+         pass_end_x = q_val(., "PassEndX"), pass_end_y = q_val(., "PassEndY")) %>%
+  distinct(game_key, eventId, .keep_all = TRUE) %>%
+  transmute(game_key, relatedEventId = eventId, Creator = playerId, Pass_Type,
+            pass_x = x, pass_y = y, pass_end_x, pass_end_y)
+
+shots <- shots %>%
+  left_join(creator_rows, by = c("game_key", "relatedEventId")) %>%
+  mutate(Creator = case_when(!is.na(Creator) ~ Creator,
+                             Pattern == "Penalty" ~ "Penalty",
+                             TRUE ~ "Unassisted"),
+         Pass_Type = coalesce(Pass_Type, ifelse(Pattern == "Penalty", "Penalty", "Unassisted")))
+
+# ---- the drought ----------------------------------------------------------------------
+goal_rows <- which(shots$Goal)
+if (!is.null(Drought_After)) goal_rows <- goal_rows[shots$date[goal_rows] <= as.Date(Drought_After)]
+last_goal_no <- if (length(goal_rows)) max(goal_rows) else 0
+last_goal <- if (last_goal_no > 0) shots[last_goal_no, ] else NULL
+
+shots <- shots %>%
+  mutate(Period = factor(ifelse(shot_no > last_goal_no, "Drought", "Before drought"),
+                         levels = c("Before drought", "Drought")))
+drought <- shots %>% filter(Period == "Drought")
+before  <- shots %>% filter(Period == "Before drought")
+
+n_d   <- nrow(drought)
+xg_d  <- sum(drought$xG)
+xgot_d <- sum(drought$xGOT)
+ot_d  <- sum(drought$OnTarget)
+games_d <- n_distinct(drought$game_key)
+last_goal_txt <- if (!is.null(last_goal)) paste0(last_goal$game_name, " (", format(last_goal$date, "%d %b"), ", ",
+                                                 last_goal$minute, "')") else "start of season"
+last_shot_date <- max(shots$date)
+
+Season_Label <- paste0(Player, " | ", Season_Name, " ", Comp_Label, " to ", format(last_shot_date, "%d-%m-%Y"))
+Drought_Label <- paste0(n_d, " ", Comp_Label, " shots since ", last_goal_txt)
+My_caption <- "<span style='color:#454545;font-size:7px;'>X @Barts78 | Bluesky @barts78 | Mastodon @DrBarts | GitHub Barts78 | LinkedIn Phil-barter | Data: Opta</span>"
+gt_caption <- "X @Barts78 | Bluesky @barts78 | Mastodon @DrBarts | GitHub Barts78 | LinkedIn Phil-barter | Data: Opta"
+
+# ---- style helpers (same look as the season specials) -----------------------------------
+theme_ai <- function(title_size = 10, subtitle_size = 7, axis = TRUE, axis_size = 7,
+                     legend_position = "top") {
+  t <- theme(plot.background = element_rect(colour = "snow", fill = "snow"),
+             plot.caption = element_markdown(),
+             panel.background = element_rect(colour = "snow", fill = "snow"),
+             plot.title = element_text(colour = "black", face = "bold", size = title_size),
+             plot.title.position = "plot",
+             plot.subtitle = element_text(colour = "black", size = subtitle_size),
+             legend.position = legend_position,
+             legend.background = element_rect(fill = "snow", colour = NA),
+             legend.key = element_rect(fill = "snow", colour = NA),
+             legend.text = element_text(size = 7), legend.title = element_text(size = 7, face = "bold"),
+             strip.background = element_rect(fill = Color_Player, colour = "black"),
+             strip.text = element_text(colour = "white", face = "bold", size = 8))
+  if (axis) t <- t + theme(axis.text = element_text(colour = "black", size = axis_size),
+                           axis.title = element_text(colour = "black", size = axis_size, face = "bold"),
+                           panel.grid.major.y = element_line(colour = "grey88", linewidth = 0.3),
+                           panel.grid.major.x = element_blank(), panel.grid.minor = element_blank(),
+                           axis.ticks = element_blank())
+  t
+}
+ai_gt <- function(df, title, subtitle = Season_Label, rowname = NULL, group = NULL) {
+  gt(df, rowname_col = rowname, groupname_col = group) %>%
+    tab_header(title = md(paste0("**", title, "**")), subtitle = subtitle) %>%
+    tab_source_note(gt_caption) %>%
+    cols_align(align = "right", columns = everything()) %>%
+    sub_missing(missing_text = "-") %>%
+    tab_options(heading.padding = px(1), heading.align = "left",
+                column_labels.background.color = "#DBDBDB",
+                row_group.background.color = "ivory4",
+                stub.background.color = "#DBDBDB",
+                column_labels.border.bottom.color = "black",
+                table.font.size = 13, heading.title.font.size = 16,
+                heading.subtitle.font.size = 13, source_notes.font.size = 8,
+                table.width = "100%") %>%
+    tab_style(locations = cells_title(groups = "title"),
+              style = list(cell_text(weight = "bold", size = 16))) %>%
+    tab_style(locations = cells_column_labels(columns = everything()),
+              style = list(cell_text(weight = "bold")))
+}
+f2 <- function(v) format(round(v, 2), nsmall = 2)
+pct <- function(v, digits = 1) paste0(format(round(100 * v, digits), nsmall = digits), "%")
+pct_txt <- function(a, b) ifelse(b > 0, paste0(round(100 * a / b), "%"), "-")
+```
+
+```{r}
+#| label: monte carlo
+#| include: false
+
+# Same engine as simulate_match_outcomes() in the match dashboards: every shot is a
+# Bernoulli trial with p = its xG (or xGOT / blend), repeated `Runs` times.
+simulate_goals <- function(xg, xgot = NULL, runs = Runs, method = "xg", xgot_weight = Blend_Weight,
+                           seed = Seed) {
+  set.seed(seed)
+  xg <- pmin(pmax(as.numeric(xg), 0), 1)
+  if (!length(xg)) return(list(goals = rep(0, runs), matrix = matrix(0, runs, 0)))
+  p <- switch(method,
+              xg    = xg,
+              xgot  = pmin(pmax(as.numeric(xgot), 0), 1),
+              blend = (1 - xgot_weight) * xg + xgot_weight * pmin(pmax(as.numeric(xgot), 0), 1),
+              stop("method must be xg, xgot or blend"))
+  draws <- rbinom(length(p) * runs, size = 1, prob = rep(p, each = runs))
+  m <- matrix(draws, nrow = runs, byrow = FALSE)
+  list(goals = rowSums(m), matrix = m)
+}
+
+mc_xg    <- simulate_goals(drought$xG, method = "xg")
+mc_xgot  <- simulate_goals(drought$xG, drought$xGOT, method = "xgot")
+mc_blend <- simulate_goals(drought$xG, drought$xGOT, method = "blend")
+
+p0_exact_xg   <- prod(1 - drought$xG)
+p0_exact_xgot <- prod(1 - drought$xGOT)
+p0_mc_xg    <- mean(mc_xg$goals == 0)
+p0_mc_xgot  <- mean(mc_xgot$goals == 0)
+p0_mc_blend <- mean(mc_blend$goals == 0)
+odds_txt <- function(p) paste0("1 in ", round(1 / p))
+
+goal_dist <- bind_rows(
+  tibble(Model = "xG (chance quality)", Goals = mc_xg$goals),
+  tibble(Model = paste0("Blend (", Blend_Weight * 100, "% xGOT)"), Goals = mc_blend$goals),
+  tibble(Model = "xGOT (shot placement)", Goals = mc_xgot$goals)) %>%
+  mutate(Goals = pmin(Goals, 8)) %>%
+  count(Model, Goals) %>%
+  group_by(Model) %>% mutate(Probability = n / sum(n)) %>% ungroup() %>%
+  mutate(Model = factor(Model, levels = c("xG (chance quality)", paste0("Blend (", Blend_Weight * 100, "% xGOT)"),
+                                          "xGOT (shot placement)")))
+
+# shot by shot: chance the run so far would be goalless
+run_curve <- drought %>%
+  mutate(run_shot = row_number(),
+         p_none_xg = cumprod(1 - xG),
+         p_none_xgot = cumprod(1 - xGOT),
+         cum_xg = cumsum(xG))
+
+# how often would a player with his season of chances have a goalless run this long?
+season_mc <- simulate_goals(shots$xG, method = "xg")$matrix
+longest_run <- apply(season_mc, 1, function(r) {
+  rl <- rle(r == 0); if (any(rl$values)) max(rl$lengths[rl$values]) else 0
+})
+p_run_season <- mean(longest_run >= n_d)
+p_run_last <- mean(rowSums(season_mc[, (ncol(season_mc) - n_d + 1):ncol(season_mc), drop = FALSE]) == 0)
+
+# expected goals in the drought from his pre-drought conversion (goals / xG)
+pre_ratio <- if (sum(before$xG) > 0) sum(before$Goal) / sum(before$xG) else NA
+```
+
+# The Drought
+
+## Row {height=18%}
+
+```{r}
+#| content: valuebox
+#| title: "Shots without a goal"
+list(icon = "crosshair", color = "danger", value = n_d)
+```
+
+```{r}
+#| content: valuebox
+#| title: "xG in the run"
+list(icon = "graph-up", color = "secondary", value = f2(xg_d))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Chance of 0 goals (xG)"
+list(icon = "dice-5", color = "warning", value = pct(p0_exact_xg))
+```
+
+```{r}
+#| content: valuebox
+#| title: "Chance of 0 goals (xGOT)"
+list(icon = "bullseye", color = "info", value = pct(p0_exact_xgot))
+```
+
+## Row {height=45%}
+
+```{r}
+#| title: In Plain English
+#| padding: 14px
+
+one_in <- function(p) trimws(format(round(1 / p), big.mark = ","))
+n_sims_blank <- round(p0_exact_xg * 1000)
+htmltools::HTML(paste0(
+  "<div class='plain-english' style='font-size:1.05rem; line-height:1.55;'>",
+  "<p><b>If Isak took these exact ", n_d, " chances 1,000 times</b>, the chances alone (xG) say he would ",
+  "draw a complete blank about <b style='color:#1F6FA3;'>", max(n_sims_blank, 1), " time", ifelse(max(n_sims_blank, 1) == 1, "", "s"),
+  "</b> - roughly <b>1 in ", one_in(p0_exact_xg), "</b>.</p>",
+  "<p>The most likely return was <b>", names(which.max(table(mc_xg$goals))), " goals</b>, and in ",
+  pct(mean(mc_xg$goals >= 3), 0), " of simulations he scored <b>3 or more</b>.</p>",
+  "<p><b>Allowing for where he actually put the ball</b> (xGOT), a blank becomes 1 in ", one_in(p0_exact_xgot),
+  " - still rare, but ", round(p0_exact_xgot / p0_exact_xg), "x more likely. Only ", ot_d, " of the ", n_d,
+  " shots hit the target, so part of the drought is his own finishing, and part is goalkeepers and luck.</p>",
+  "</div>"))
+```
+
+```{r}
+#| title: How Likely Was a Blank? (10,000 simulations)
+#| label: drought-goal-probability
+#| fig-width: 8
+#| fig-height: 3.6
+#| fig-dpi: 200
+
+goal_levels <- c("0 goals", "1 goal", "2 goals", "3 goals", "4 goals", "5 goals", "6+ goals")
+# cold colours, but each step clearly different: ice -> sky -> blue -> navy -> indigo -> purple
+goal_fill <- setNames(c("grey20", "#DDF3FB", "#8ED3F2", "#3FA9E0", "#1C6FB5", "#22398A", "#5B2C83"), goal_levels)
+goal_text <- setNames(c("white", "black", "black", "black", "white", "white", "white"), goal_levels)
+goal_short <- setNames(c("0", "1", "2", "3", "4", "5", "6+"), goal_levels)
+model_names <- c("Chances (xG)", paste0("Blend (", Blend_Weight * 100, "% xGOT)"), "Placement (xGOT)")
+
+donut_d <- bind_rows(
+  tibble(Model = model_names[1], Goals = mc_xg$goals),
+  tibble(Model = model_names[2], Goals = mc_blend$goals),
+  tibble(Model = model_names[3], Goals = mc_xgot$goals)) %>%
+  mutate(Outcome = factor(goal_levels[pmin(Goals, 6) + 1], levels = goal_levels),
+         Model = factor(Model, levels = model_names)) %>%
+  count(Model, Outcome, .drop = FALSE) %>%
+  group_by(Model) %>%
+  mutate(Probability = 100 * n / sum(n), ymax = cumsum(Probability), ymin = ymax - Probability,
+         mid = (ymin + ymax) / 2, text_col = unname(goal_text[as.character(Outcome)])) %>%
+  ungroup()
+# centre figure: the exact chance of a blank, prod(1 - p), so it matches the text card
+p_blend <- (1 - Blend_Weight) * drought$xG + Blend_Weight * drought$xGOT
+exact_p0 <- setNames(c(prod(1 - drought$xG), prod(1 - p_blend), prod(1 - drought$xGOT)), model_names)
+centre <- donut_d %>% filter(Outcome == "0 goals") %>%
+  mutate(p = unname(exact_p0[as.character(Model)]), Probability_exact = 100 * p,
+         label = paste0("Actual: 0 goals\n", format(round(Probability_exact, 1), nsmall = 1), "%\n",
+                        ifelse(p > 0, paste0("1 in ", trimws(format(round(1 / p), big.mark = ","))), "never")))
+
+ggplot(donut_d) +
+  geom_rect(aes(xmin = 2.8, xmax = 4.2, ymin = ymin, ymax = ymax, fill = Outcome), colour = "snow", linewidth = 0.9) +
+  # black arc marks what actually happened (a blank); widened slightly so a tiny slice is visible
+  geom_rect(data = centre, aes(xmin = 4.3, xmax = 4.6, ymin = ymin, ymax = pmax(ymax, 0.8)), fill = "black") +
+  # label = goals in the run + share of simulations, e.g. "3g\n24%"
+  geom_text(aes(x = 3.5, y = mid,
+                label = ifelse(Probability >= 5, paste0(goal_short[as.character(Outcome)], "g\n", round(Probability), "%"), ""),
+                colour = text_col), size = 2.1, fontface = "bold", lineheight = 0.85) +
+  geom_text(data = centre, aes(x = 0, y = 0, label = label), size = 2.6, lineheight = 0.9, fontface = "bold") +
+  scale_colour_identity() +
+  scale_fill_manual(values = goal_fill, drop = FALSE, guide = "none") +
+  coord_polar(theta = "y", start = 0) +
+  scale_x_continuous(limits = c(0, 4.7)) +
+  facet_wrap(~Model, ncol = 3) +
+  labs(title = paste0("Goals Isak 'Should' Have Scored From His ", n_d, " Drought Shots"),
+       subtitle = paste0(Drought_Label, "\nSegments = goals in the run (share of 10,000 simulations) | black arc = what happened | centre = exact chance of a blank"),
+       caption = My_caption) +
+  theme_ai(axis = FALSE, legend_position = "none") +
+  theme(axis.text = element_blank(), axis.title = element_blank(), axis.ticks = element_blank(),
+        panel.grid = element_blank(), panel.grid.major = element_blank(), panel.grid.major.y = element_blank(),
+        strip.background = element_rect(fill = "snow", colour = NA),
+        strip.text = element_text(colour = "black", face = "bold", size = 8),
+        legend.key.size = unit(0.35, "cm"))
+```
+
+## Row {height=40%}
+
+```{r}
+#| title: The Run in Numbers
+#| padding: 10px
+
+tibble(
+  Metric = c("Last goal", "Games in the run", "Shots", "On target", "xG", "xG per shot",
+             "Big chances", "xGOT (on target)", "xGOT - xG",
+             "P(0 goals) exact, xG", paste0("P(0 goals) MC (", format(Runs, big.mark = ","), " runs), xG"),
+             "P(0 goals) MC, blend", "P(0 goals) MC, xGOT",
+             "Most likely goals (xG model)",
+             "Goals at his pre-drought rate"),
+  Value = c(last_goal_txt, games_d, n_d, paste0(ot_d, " (", pct_txt(ot_d, n_d), ")"), f2(xg_d), f2(xg_d / n_d),
+            sum(drought$BigChance), f2(xgot_d), sprintf("%+.2f", xgot_d - xg_d),
+            paste0(pct(p0_exact_xg), " (", odds_txt(p0_exact_xg), ")"), pct(p0_mc_xg),
+            pct(p0_mc_blend), pct(p0_mc_xgot),
+            as.character(as.integer(names(which.max(table(mc_xg$goals))))),
+            ifelse(is.na(pre_ratio), "-", f2(xg_d * pre_ratio)))
+) %>%
+  ai_gt("Isak's Goalless Run", Drought_Label) %>%
+  cols_align("left", Metric)
+```
+
+```{r}
+#| title: How Many Goals Should the Run Have Produced?
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+ggplot(goal_dist, aes(x = factor(Goals), y = Probability, fill = Model)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.8, colour = "#454545", linewidth = 0.2) +
+  geom_text(aes(label = ifelse(Probability >= 0.02, paste0(round(100 * Probability), "%"), "")),
+            position = position_dodge(width = 0.85), vjust = -0.3, size = 2) +
+  scale_fill_manual(values = c("#BFE5F7", "#5DBBE8", "#1F6FA3"), name = NULL) +
+  scale_x_discrete(labels = function(x) ifelse(x == "8", "8+", x)) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.12))) +
+  labs(title = paste0("Goals from the ", n_d, " Drought Shots - ", format(Runs, big.mark = ","), " Simulations"),
+       subtitle = paste0(Drought_Label, " | actual = 0 | P(0): xG ", pct(p0_mc_xg), ", blend ",
+                         pct(p0_mc_blend), ", xGOT ", pct(p0_mc_xgot)),
+       x = "Goals", y = "Probability", caption = My_caption) +
+  theme_ai()
+```
+
+## Row {height=42%}
+
+```{r}
+#| title: Shot by Shot - Chance the Run Stays Goalless
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+rc_long <- run_curve %>%
+  select(run_shot, game_name, xG, Outcome, `xG model` = p_none_xg, `xGOT model` = p_none_xgot) %>%
+  pivot_longer(c(`xG model`, `xGOT model`), names_to = "Model", values_to = "P")
+game_breaks <- run_curve %>% group_by(game_key) %>% summarise(first = min(run_shot), date = min(date)) %>%
+  arrange(first)
+
+ggplot(rc_long, aes(run_shot, P, colour = Model)) +
+  geom_vline(xintercept = game_breaks$first[-1] - 0.5, colour = "grey80", linewidth = 0.3) +
+  geom_step(linewidth = 0.8) +
+  geom_point(data = filter(rc_long, Model == "xG model"), aes(size = xG), colour = Color_Drought, alpha = 0.8) +
+  annotate("text", x = n_d, y = p0_exact_xg, label = pct(p0_exact_xg), hjust = -0.2, size = 2.6,
+           colour = Color_Drought_Dark, fontface = "bold") +
+  annotate("text", x = n_d, y = p0_exact_xgot, label = pct(p0_exact_xgot), hjust = -0.2, size = 2.6,
+           colour = "grey25", fontface = "bold") +
+  scale_colour_manual(values = c(`xG model` = Color_Drought_Dark, `xGOT model` = "grey25"), name = NULL) +
+  scale_size_continuous(range = c(0.6, 4), name = "Shot xG") +
+  scale_y_continuous(labels = scales::percent, limits = c(0, 1)) +
+  scale_x_continuous(breaks = seq(1, n_d, 2), expand = expansion(add = c(0.5, 2.5))) +
+  labs(title = "How Unlikely Has the Run Become?",
+       subtitle = paste0("Running product of (1 - xG) and (1 - xGOT) | grey lines = new game | ", Drought_Label),
+       x = "Shot in the run", y = "P(still no goal)", caption = My_caption) +
+  theme_ai()
+```
+
+```{r}
+#| title: Season View - Goals vs xG, Shot by Shot
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+cum <- shots %>% mutate(`Cumulative xG` = cumsum(xG), `Cumulative goals` = cumsum(Goal)) %>%
+  select(shot_no, Period, `Cumulative xG`, `Cumulative goals`) %>%
+  pivot_longer(-c(shot_no, Period), names_to = "Series", values_to = "Value")
+
+ggplot(cum, aes(shot_no, Value, colour = Series)) +
+  annotate("rect", xmin = last_goal_no + 0.5, xmax = max(shots$shot_no) + 0.5, ymin = -Inf, ymax = Inf,
+           fill = Color_Drought, alpha = 0.15) +
+  annotate("text", x = last_goal_no + n_d / 2, y = 0.5, label = paste0("Drought: ", n_d, " shots, ", f2(xg_d), " xG"),
+           size = 2.5, colour = Color_Drought_Dark, fontface = "bold") +
+  geom_step(linewidth = 0.8) +
+  scale_colour_manual(values = c(`Cumulative xG` = "grey40", `Cumulative goals` = "#C8102E"), name = NULL) +
+  labs(title = paste0(Player, " - Goals vs xG Across the Season"),
+       subtitle = paste0(Season_Label, " | ", sum(shots$Goal), " goals from ", f2(sum(shots$xG)), " xG (",
+                         nrow(shots), " shots) | P(a ", n_d, "+ shot goalless run somewhere in his season) = ",
+                         pct(p_run_season)),
+       x = "Shot number (season)", y = "Goals / xG", caption = My_caption) +
+  theme_ai()
+```
+
+## Row
+
+```{r}
+#| title: Every Shot in the Run
+#| padding: 10px
+
+drought %>%
+  mutate(Date = format(date, "%d %b"), Min = minute) %>%
+  select(Date, Game = game_name, Min, Body, Pattern, Creator, Outcome, xG, xGOT) %>%
+  mutate(`xGOT - xG` = ifelse(Outcome %in% c("Saved", "Goal"), xGOT - xG, NA)) %>%
+  ai_gt("Drought Shot Log", Drought_Label) %>%
+  fmt_number(c(xG, xGOT, `xGOT - xG`), decimals = 2) %>%
+  cols_align("left", c(Date, Game, Body, Pattern, Creator, Outcome)) %>%
+  data_color(columns = xG, palette = c("white", Color_Drought), domain = c(0, max(1, max(drought$xG)))) %>%
+  data_color(columns = `xGOT - xG`, palette = c("#C8102E", "white", "#00A398"), domain = c(-0.6, 0.6),
+             na_color = "white") %>%
+  tab_footnote("xGOT - xG only for shots on target (saved). Off-target and blocked shots have xGOT 0.")
+```
+
+# Shot Placement
+
+## Row {height=55%}
+
+```{r}
+#| title: Where in the Goal - Before vs During the Drought
+#| fig-width: 9
+#| fig-height: 3.2
+#| fig-dpi: 200
+
+# Opta goal mouth: posts at y 44.62 / 55.38 (7.32 m of a 68 m pitch), crossbar at z 38
+gm <- shots %>% filter(!Blocked, !is.na(goalMouthY), !is.na(goalMouthZ)) %>%
+  # flip so we view the goal from the shooter's side; wild misses are pulled in to the edge of the frame
+  mutate(gy = pmin(pmax(100 - goalMouthY, 36.6), 63.4), goalMouthZ = pmin(goalMouthZ, 96))
+
+goal_frame <- function() list(
+  annotate("rect", xmin = 36, xmax = 64, ymin = -3, ymax = 0, fill = "#7FB77E", alpha = 0.6),
+  annotate("rect", xmin = 44.62, xmax = 55.38, ymin = 0, ymax = 38, fill = "white", colour = NA),
+  annotate("segment", x = c(44.62, 55.38, 44.62), xend = c(44.62, 55.38, 55.38), y = c(0, 0, 38),
+           yend = c(38, 38, 38), linewidth = 1.4, colour = "#222222"),
+  annotate("segment", x = c(48.21, 51.79), xend = c(48.21, 51.79), y = 0, yend = 38, colour = "grey85",
+           linetype = "dotted"),
+  annotate("segment", x = 44.62, xend = 55.38, y = 19, yend = 19, colour = "grey85", linetype = "dotted"))
+
+out_cols <- c(Goal = "#C8102E", Saved = "#1F4E79", Woodwork = "#F6A01A", `Off target` = "grey55")
+
+ggplot(gm, aes(gy, goalMouthZ)) +
+  goal_frame() +
+  geom_point(aes(fill = Outcome, size = xG), shape = 21, colour = "black", alpha = 0.85, stroke = 0.3) +
+  facet_period() +
+  scale_fill_manual(values = out_cols, name = NULL) +
+  scale_size_continuous(range = c(1.2, 6), name = "xG") +
+  # goal is 7.32 m = 10.76 units wide and 2.44 m = 38 units high, so scale z to metres-equivalent
+  coord_fixed(xlim = c(36, 64), ylim = c(-3, 100), ratio = (2.44 / 38) / (7.32 / 10.76)) +
+  labs(title = "Shot Placement - View From the Shooter",
+       subtitle = paste0(Season_Label, " | blocked shots removed | dotted lines split the goal into thirds and halves | misses beyond the frame sit on its edge"),
+       caption = My_caption, x = NULL, y = NULL) +
+  theme_ai(axis = FALSE, legend_position = "right") +
+  theme(axis.text = element_blank(), axis.ticks = element_blank(), panel.grid = element_blank())
+```
+
+## Row {height=45%}
+
+```{r}
+#| title: On-Target Placement Zones
+#| fig-width: 6
+#| fig-height: 4
+#| fig-dpi: 200
+
+pl <- shots %>% filter(OnTarget, !is.na(Placement)) %>%
+  mutate(Height = ifelse(grepl("^High", Placement), "High", "Low"),
+         Side = factor(sub("^(High|Low) ", "", Placement), levels = c("left", "centre", "right"))) %>%
+  group_by(Period, Height, Side) %>%
+  summarise(Shots = n(), Goals = sum(Goal), xGOT = sum(xGOT), .groups = "drop") %>%
+  group_by(Period) %>% mutate(Share = Shots / sum(Shots)) %>% ungroup()
+
+ggplot(pl, aes(Side, factor(Height, levels = c("Low", "High")), fill = Period, alpha = Share)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = paste0(Shots, " shots\n", Goals, " goals\n", round(100 * Share), "%")), size = 2.3, alpha = 1) +
+  facet_period() +
+  scale_fill_manual(values = period_cols, guide = "none") +
+  scale_alpha_continuous(range = c(0.15, 1), guide = "none") +
+  scale_x_discrete(labels = c("Left", "Centre", "Right")) +
+  labs(title = "On-Target Shots by Goal Zone (Opta)",
+       subtitle = "Left / right as Opta records it (from the shooter's view) | share of on-target shots in each period",
+       x = NULL, y = NULL, caption = My_caption) +
+  theme_ai(legend_position = "none") + theme(panel.grid = element_blank())
+```
+
+```{r}
+#| title: Shot Locations
+#| fig-width: 6
+#| fig-height: 4
+#| fig-dpi: 200
+
+ggplot(shots) +
+  annotate_pitch(dimensions = pitch_opta, fill = "#DBDBDB", colour = "#454545") +
+  theme_pitch() +
+  geom_point(aes(x, y, fill = Outcome, size = xG), shape = 21, colour = "black", alpha = 0.8, stroke = 0.25) +
+  facet_period() +
+  scale_fill_manual(values = c(out_cols, Blocked = "white"), name = NULL) +
+  scale_size_continuous(range = c(0.8, 5), name = "xG") +
+  coord_flip(xlim = c(60, 100.5), ylim = c(100, 0)) +
+  labs(title = "Where the Shots Came From",
+       subtitle = paste0(Season_Label, " | size = xG"), caption = My_caption) +
+  theme_ai(axis = FALSE, legend_position = "right")
+```
+
+# xGOT
+
+## Row {height=45%}
+
+```{r}
+#| title: Shot-Stopping vs Shot Placement - Where the Goals Went
+#| padding: 10px
+
+split_tbl <- function(d) {
+  tibble(Shots = nrow(d), `On target` = sum(d$OnTarget), `On target %` = mean(d$OnTarget),
+         Goals = sum(d$Goal), xG = sum(d$xG), `xG / shot` = mean(d$xG),
+         `xG on target` = sum(d$xG[d$OnTarget]), xGOT = sum(d$xGOT),
+         `Placement (xGOT - xG on target)` = sum(d$xGOT[d$OnTarget] - d$xG[d$OnTarget]),
+         `Off-target xG lost` = -sum(d$xG[!d$OnTarget]),
+         `Keeper / luck (Goals - xGOT)` = sum(d$Goal) - sum(d$xGOT),
+         `Finishing (Goals - xG)` = sum(d$Goal) - sum(d$xG))
+}
+bind_rows(split_tbl(before) %>% mutate(Period = "Before drought"),
+          split_tbl(drought) %>% mutate(Period = "Drought"),
+          split_tbl(shots) %>% mutate(Period = "Season")) %>%
+  relocate(Period) %>%
+  ai_gt("Breaking Down the Finishing", "Goals - xG = (xGOT - xG on target) + (off-target xG lost) + (Goals - xGOT)") %>%
+  fmt_percent(`On target %`, decimals = 0) %>%
+  fmt_number(c(xG, `xG / shot`, `xG on target`, xGOT, `Placement (xGOT - xG on target)`, `Off-target xG lost`,
+               `Keeper / luck (Goals - xGOT)`, `Finishing (Goals - xG)`), decimals = 2, force_sign = FALSE) %>%
+  cols_align("left", Period) %>%
+  data_color(columns = c(`Placement (xGOT - xG on target)`, `Keeper / luck (Goals - xGOT)`, `Finishing (Goals - xG)`),
+             palette = c("#C8102E", "white", "#00A398"), domain = c(-5, 5))
+```
+
+## Row {height=55%}
+
+```{r}
+#| title: xGOT Added or Lost on Each On-Target Shot
+#| fig-width: 9
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+ot <- shots %>% filter(OnTarget) %>% mutate(delta = xGOT - xG,
+                                            lab = paste0(format(date, "%d %b"), " ", expandedMinute, "'"))
+ggplot(ot, aes(shot_no, delta, fill = Outcome)) +
+  annotate("rect", xmin = last_goal_no + 0.5, xmax = max(shots$shot_no) + 0.5, ymin = -Inf, ymax = Inf,
+           fill = Color_Drought, alpha = 0.15) +
+  geom_hline(yintercept = 0, colour = "black", linewidth = 0.3) +
+  geom_col(width = 0.8, colour = "#454545", linewidth = 0.15) +
+  scale_fill_manual(values = out_cols, name = NULL) +
+  labs(title = "Did His Placement Add to the Chance? (xGOT - xG, on-target shots)",
+       subtitle = paste0(Season_Label, " | shaded = drought | above 0 = placement made the chance better | drought total ",
+                         sprintf("%+.2f", sum(ot$delta[ot$Period == "Drought"])), " from ",
+                         sum(ot$Period == "Drought"), " on target"),
+       x = "Shot number (season)", y = "xGOT - xG", caption = My_caption) +
+  theme_ai()
+```
+
+```{r}
+#| title: Per-Game Finishing Ledger
+#| fig-width: 9
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+pg <- shots %>% group_by(date, game_key, game_name) %>%
+  summarise(xG = sum(xG), xGOT = sum(xGOT), Goals = sum(Goal), .groups = "drop") %>%
+  arrange(date) %>%
+  mutate(lab = paste0(format(date, "%d %b"), "\n", sub(" vs ", " v ", game_name)),
+         lab = factor(lab, levels = lab)) %>%
+  pivot_longer(c(xG, xGOT, Goals), names_to = "Measure", values_to = "Value") %>%
+  mutate(Measure = factor(Measure, levels = c("xG", "xGOT", "Goals")))
+
+ggplot(pg, aes(lab, Value, fill = Measure)) +
+  geom_col(position = position_dodge(width = 0.85), width = 0.8, colour = "#454545", linewidth = 0.15) +
+  scale_fill_manual(values = c(xG = "grey60", xGOT = "#00A398", Goals = "#C8102E"), name = NULL) +
+  labs(title = "Game by Game: xG, xGOT and Goals",
+       subtitle = Season_Label, x = NULL, y = NULL, caption = My_caption) +
+  theme_ai() + theme(axis.text.x = element_text(size = 4.5, angle = 90, hjust = 1, vjust = 0.5))
+```
+
+# Pattern & Body Part
+
+## Row {height=50%}
+
+```{r}
+#| title: Shots by Pattern of Play
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+group_summary <- function(d, var) {
+  d %>% group_by(Period, Group = .data[[var]]) %>%
+    summarise(Shots = n(), Goals = sum(Goal), xG = sum(xG), `On target` = sum(OnTarget),
+              xGOT = sum(xGOT), .groups = "drop") %>%
+    mutate(`xG / shot` = xG / Shots, `Goals - xG` = Goals - xG)
+}
+pat <- group_summary(shots, "Pattern")
+
+ggplot(pat, aes(x = reorder(Group, Shots), y = Shots, fill = forcats::fct_rev(Period))) +
+  geom_col(position = position_dodge(width = 0.85, preserve = "single"), width = 0.8, colour = "#454545",
+           linewidth = 0.2) +
+  geom_text(aes(label = paste0(Shots, " (", Goals, "g, ", f2(xG), " xG)")),
+            position = position_dodge(width = 0.85, preserve = "single"), hjust = -0.05, size = 2.2) +
+  coord_flip() +
+  scale_fill_manual(values = period_cols, name = NULL, breaks = names(period_cols)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.45))) +
+  labs(title = "Where the Shots Come From - Pattern of Play",
+       subtitle = paste0(Season_Label, " | label = shots (goals, xG)"),
+       x = NULL, y = "Shots", caption = My_caption) +
+  theme_ai() + theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "grey88"))
+```
+
+```{r}
+#| title: Shots by Body Part
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+bod <- group_summary(shots, "Body")
+
+ggplot(bod, aes(x = reorder(Group, Shots), y = Shots, fill = forcats::fct_rev(Period))) +
+  geom_col(position = position_dodge(width = 0.85, preserve = "single"), width = 0.8, colour = "#454545",
+           linewidth = 0.2) +
+  geom_text(aes(label = paste0(Shots, " (", Goals, "g, ", f2(xG), " xG, ", `On target`, " on target)")),
+            position = position_dodge(width = 0.85, preserve = "single"), hjust = -0.05, size = 2.2) +
+  coord_flip() +
+  scale_fill_manual(values = period_cols, name = NULL, breaks = names(period_cols)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.6))) +
+  labs(title = "Header, Left or Right Foot?",
+       subtitle = paste0(Season_Label, " | label = shots (goals, xG, on target)"),
+       x = NULL, y = "Shots", caption = My_caption) +
+  theme_ai() + theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "grey88"))
+```
+
+## Row {height=50%}
+
+```{r}
+#| title: Pattern and Body Part Table
+#| padding: 10px
+
+bind_rows(pat %>% mutate(Split = "Pattern of play"), bod %>% mutate(Split = "Body part")) %>%
+  mutate(`On target %` = `On target` / Shots,
+         `xGOT - xG (on target)` = NA_real_) %>%
+  select(Split, Group, Period, Shots, Goals, xG, `xG / shot`, `On target %`, xGOT, `Goals - xG`) %>%
+  arrange(Split, Group, Period) %>%
+  mutate(Row = paste(Group, "-", Period)) %>%
+  select(-Group, -Period) %>%
+  ai_gt("Finishing by Situation and Body Part", Season_Label, rowname = "Row", group = "Split") %>%
+  fmt_number(c(xG, `xG / shot`, xGOT, `Goals - xG`), decimals = 2) %>%
+  fmt_percent(`On target %`, decimals = 0) %>%
+  data_color(columns = `Goals - xG`, palette = c("#C8102E", "white", "#00A398"), domain = c(-4, 4))
+```
+
+```{r}
+#| title: Drought Profile - Shot Type Mix
+#| fig-width: 7
+#| fig-height: 4.2
+#| fig-dpi: 200
+
+mix <- shots %>%
+  transmute(Period, `Big chance` = BigChance, `First time` = FirstTouch, Header = Body == "Header",
+            `Weaker (left) foot` = Body == "Left foot", `Inside six-yard box` = Zone == "Six-yard box",
+            `Outside box` = Zone == "Outside box", Assisted = Creator != "Unassisted") %>%
+  pivot_longer(-Period, names_to = "Type", values_to = "Flag") %>%
+  group_by(Period, Type) %>% summarise(Share = mean(Flag), .groups = "drop")
+
+ggplot(mix, aes(x = Type, y = Share, fill = Period)) +
+  geom_col(position = position_dodge(width = 0.8), width = 0.75, colour = "#454545", linewidth = 0.2) +
+  geom_text(aes(label = paste0(round(100 * Share), "%")), position = position_dodge(width = 0.8),
+            vjust = -0.3, size = 2.2) +
+  scale_fill_manual(values = period_cols, name = NULL) +
+  scale_y_continuous(labels = scales::percent, expand = expansion(mult = c(0, 0.15))) +
+  labs(title = "Has the Type of Shot Changed?",
+       subtitle = paste0(Season_Label, " | share of shots in each period"),
+       x = NULL, y = NULL, caption = My_caption) +
+  theme_ai() + theme(axis.text.x = element_text(size = 6))
+```
+
+# Chance Creators
+
+## Row {height=50%}
+
+```{r}
+#| title: Who Creates Isak's Chances?
+#| fig-width: 7
+#| fig-height: 4.5
+#| fig-dpi: 200
+
+cr <- shots %>% group_by(Creator, Period) %>%
+  summarise(Shots = n(), xG = sum(xG), Goals = sum(Goal), .groups = "drop") %>%
+  group_by(Creator) %>% mutate(total_xg = sum(xG)) %>% ungroup()
+
+ggplot(cr, aes(x = reorder(Creator, total_xg), y = xG, fill = Period)) +
+  geom_col(colour = "#454545", linewidth = 0.2, width = 0.75) +
+  geom_text(data = cr %>% group_by(Creator) %>%
+              summarise(total_xg = sum(xG), Shots = sum(Shots), Goals = sum(Goals)),
+            aes(x = Creator, y = total_xg, label = paste0(Shots, " shots, ", Goals, "g"), fill = NULL),
+            hjust = -0.1, size = 2.2) +
+  coord_flip() +
+  scale_fill_manual(values = period_cols, name = NULL, breaks = names(period_cols)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.3))) +
+  labs(title = "Chance Creators - xG Set Up for Isak",
+       subtitle = paste0(Season_Label, " | creator = player whose pass led to the shot (Opta related event)"),
+       x = NULL, y = "xG created for Isak", caption = My_caption) +
+  theme_ai() + theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "grey88"))
+```
+
+```{r}
+#| title: How the Chances Arrive - Pass Type
+#| fig-width: 7
+#| fig-height: 4.5
+#| fig-dpi: 200
+
+pt <- group_summary(shots, "Pass_Type")
+ggplot(pt, aes(x = reorder(Group, Shots), y = Shots, fill = forcats::fct_rev(Period))) +
+  geom_col(position = position_dodge(width = 0.85, preserve = "single"), width = 0.8, colour = "#454545",
+           linewidth = 0.2) +
+  geom_text(aes(label = paste0(Shots, " (", Goals, "g, ", f2(xG), " xG)")),
+            position = position_dodge(width = 0.85, preserve = "single"), hjust = -0.05, size = 2.2) +
+  coord_flip() +
+  scale_fill_manual(values = period_cols, name = NULL, breaks = names(period_cols)) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.45))) +
+  labs(title = "Type of Pass Before the Shot",
+       subtitle = paste0(Season_Label, " | label = shots (goals, xG)"),
+       x = NULL, y = "Shots", caption = My_caption) +
+  theme_ai() + theme(panel.grid.major.y = element_blank(), panel.grid.major.x = element_line(colour = "grey88"))
+```
+
+## Row {height=50%}
+
+```{r}
+#| title: Chance Creation Map
+#| fig-width: 9
+#| fig-height: 4.5
+#| fig-dpi: 200
+
+top_creators <- cr %>% group_by(Creator) %>% summarise(x = sum(xG)) %>%
+  filter(!Creator %in% c("Unassisted", "Penalty")) %>% slice_max(x, n = 5) %>% pull(Creator)
+cm <- shots %>% filter(!is.na(pass_x)) %>%
+  mutate(Who = ifelse(Creator %in% top_creators, Creator, "Others"),
+         Who = factor(Who, levels = c(top_creators, "Others")))
+creator_cols <- setNames(c("#C8102E", "#1F4E79", "#00A398", "#F6A01A", "#7B2D8E", "grey55")[seq_len(length(top_creators) + 1)],
+                         c(top_creators, "Others"))
+
+ggplot(cm) +
+  annotate_pitch(dimensions = pitch_opta, fill = "#DBDBDB", colour = "#454545") +
+  theme_pitch() +
+  geom_segment(aes(x = pass_x, y = pass_y, xend = x, yend = y, colour = Who),
+               arrow = arrow(length = unit(0.08, "cm"), type = "closed"), linewidth = 0.4, alpha = 0.75) +
+  geom_point(aes(x, y, size = xG, fill = Goal), shape = 21, colour = "black", stroke = 0.25) +
+  facet_period() +
+  scale_colour_manual(values = creator_cols, name = NULL) +
+  scale_fill_manual(values = c(`TRUE` = "#C8102E", `FALSE` = "white"), labels = c("No goal", "Goal"), name = NULL) +
+  scale_size_continuous(range = c(0.6, 4), guide = "none") +
+  coord_flip(xlim = c(45, 100.5), ylim = c(100, 0)) +
+  labs(title = "From Pass to Shot",
+       subtitle = paste0(Season_Label, " | arrow = pass start to shot location | dot size = xG, red = goal"),
+       caption = My_caption) +
+  theme_ai(axis = FALSE, legend_position = "right")
+```
+
+```{r}
+#| title: Creator Table
+#| padding: 10px
+
+shots %>% group_by(Creator) %>%
+  summarise(Shots = n(), `Drought shots` = sum(Period == "Drought"), Goals = sum(Goal),
+            xG = sum(xG), `xG / shot` = mean(xG), `Drought xG` = sum(xG[Period == "Drought"]),
+            `Big chances` = sum(BigChance), .groups = "drop") %>%
+  arrange(desc(xG)) %>%
+  ai_gt("Isak's Chance Creators", Season_Label) %>%
+  fmt_number(c(xG, `xG / shot`, `Drought xG`), decimals = 2) %>%
+  cols_align("left", Creator) %>%
+  data_color(columns = xG, palette = c("white", Color_Before)) %>%
+  data_color(columns = `Drought xG`, palette = c("white", Color_Drought))
+```
+
+# Methods
+
+## Row
+
+::: {.card .method-card title="How this dashboard works"}
+**Data.** Opta event data (via WhoScored) for Liverpool's Premier League games this season (set `Shot_Comps` to add the Champions League and League Cup), with FotMob xG and xGOT on each shot. Own goals are excluded. The drought starts after Isak's last Premier League goal and runs to his most recent league shot; goals and shots in other competitions are not counted.
+
+**Monte Carlo model.** The same approach as the match dashboards' scoreline model. Each shot is treated as a coin flip that lands as a goal with probability equal to its xG, and the whole run of shots is replayed 10,000 times (seed 1111). The share of replays with zero goals is the chance of the drought. The exact answer is the product of (1 - xG) over the shots; the simulation and the exact figure should agree to within a fraction of a percent.
+
+**Three versions.** *xG* uses the chance quality before the shot is struck. *xGOT* uses the post-shot value: an off-target or blocked shot is worth 0, so this asks how unlucky he has been given where he actually put the ball. *Blend* weights xGOT at 60% and xG at 40%, as in the match dashboards.
+
+**Season run check.** The whole season of shots is simulated 10,000 times; the figure shows how often a goalless run at least as long as this one appears somewhere in his season by chance.
+
+**Finishing split.** Goals - xG = (xGOT - xG on target) + (xG lost on off-target and blocked shots) + (Goals - xGOT). The first is placement on shots that hit the target, the second is xG thrown away by missing the target, and the third is the goalkeeper and luck.
+
+**Pattern of play and body part** come from Opta's shot qualifiers (RegularPlay, FastBreak, SetPiece, FromCorner, DirectFreekick, Penalty; Head, LeftFoot, RightFoot). **Creator** is the player whose pass Opta links to the shot (related event). Shots with no linked pass are unassisted.
+
+**Goal mouth.** Opta's goal-mouth co-ordinates, posts at 44.6 and 55.4 across, crossbar at 38 high, drawn from the shooter's view. Blocked shots are left off the placement chart.
+:::

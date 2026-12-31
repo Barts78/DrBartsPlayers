@@ -1,0 +1,123 @@
+---
+title: "Dr Barts"
+subtitle: "Player Specials"
+image: Images/Social_profile.png
+
+format:
+  html:
+    theme:
+      - litera
+      - Matchdash.scss
+    page-layout: full
+---
+
+:::::: hero
+:::: hero-text
+# Dr Barts
+
+<p class="hero-kicker">
+
+Football Stats Hub
+
+</p>
+
+<p class="hero-blurb">
+
+I am a part time football analyst specialising in the Quarto and R ecosystems.
+
+</p>
+
+::: hero-links
+<a class="hero-link" href="https://github.com/Barts78"><i class="bi bi-github"></i></a> <a class="hero-link" href="https://twitter.com/Barts78"><i class="bi bi-twitter"></i></a> <a class="hero-link" href="https://www.linkedin.com/in/phil-barter-55500122/"><i class="bi bi-linkedin"></i></a> <a class="hero-link" href="https://bsky.app/profile/barts78.bsky.social"><i class="bi bi-bluesky"></i></a>
+:::
+::::
+
+::: hero-portrait
+![](Images/Social_profile.png){.hero-avatar}
+:::
+::::::
+
+:::: bio-card
+::: bio-title
+<b>Bio</b>
+:::
+
+One-off deep dives into individual players for **AnfieldIndex** and **The Under Pressure Podcast**.
+
+<div style="margin-top:1rem; text-align:center;">
+
+<a href="https://patreon.com/UnderPressurePodcastLFC?utm_medium=unknown&utm_source=join_link&utm_campaign=creatorshare_fan&utm_content=copyLink"
+   target="_blank"
+   class="btn btn-danger btn-lg"
+   style="font-weight:600;">
+
+🎙️ Join the Under Pressure Patreon
+
+</a>
+
+</div>
+
+<p class="bio-affiliation" style="margin-top:0.75rem; font-size:0.85em; color:#666;">
+Dr Phil Barter – Associate Professor, Middlesex University (Mauritius &amp; London). ORCID: <a href="https://orcid.org/0009-0005-4041-4288" target="_blank">https://orcid.org/0009-0005-4041-4288</a>. Views and analysis are my own and do not represent the university.
+</p>
+::::
+## Browse Player Specials
+
+```{r}
+#| echo: false
+#| message: false
+#| results: asis
+
+# one card per special: a folder holding a rendered dashboard in docs/
+base_dir <- "."
+sp_dirs <- list.dirs(base_dir, recursive = FALSE, full.names = FALSE)
+sp_dirs <- sort(sp_dirs[!grepl("^\\.", sp_dirs) & !sp_dirs %in% c("Images", "index_files")])
+
+default_thumb <- "Images/Premier-League-ball.png"
+
+# thumbnail: the chart labelled drought-goal-probability (or any chart labelled
+# thumbnail) if the dashboard has one, otherwise its first chart, otherwise the ball
+pick_thumb <- function(sp, html_file) {
+  figs <- file.path(sp, "docs", paste0(sub("\\.html$", "", html_file), "_files"), "figure-html")
+  pngs <- if (dir.exists(figs)) list.files(figs, pattern = "\\.png$") else character(0)
+  if (!length(pngs)) return(default_thumb)
+  pref <- pngs[grepl("^(thumbnail|drought-goal-probability)", pngs)]
+  utils::URLencode(file.path(figs, if (length(pref)) pref[1] else sort(pngs)[1]))
+}
+
+extract_title <- function(html_path) {
+  x <- tryCatch(paste(readLines(html_path, warn = FALSE, encoding = "UTF-8"), collapse = "\n"),
+                error = function(e) "")
+  m <- regmatches(x, regexpr("(?is)<title>\\s*([^<]+?)\\s*</title>", x, perl = TRUE))
+  if (!length(m)) return("Open dashboard")
+  t <- trimws(gsub("(?is)</?title>", "", m, perl = TRUE))
+  t <- gsub("\\s*[|-]\\s*Quarto$", "", t)
+  if (nzchar(t)) t else "Open dashboard"
+}
+
+cards <- vapply(sp_dirs, function(sp) {
+  docs_dir <- file.path(base_dir, sp, "docs")
+  if (!dir.exists(docs_dir)) return(NA_character_)
+  html_files <- list.files(docs_dir, pattern = "\\.html$")
+  if (!length(html_files)) return(NA_character_)
+  html_file <- sort(html_files)[1]
+  url <- utils::URLencode(file.path(sp, "docs", html_file))
+  sprintf(paste0(
+    '<div class="g-col-12 g-col-md-6 g-col-lg-4">\n',
+    '  <div class="card season-card">\n',
+    '    <div class="season-card-media">\n',
+    '      <img src="%s" class="card-img-top img-fluid" alt="%s thumbnail">\n',
+    '    </div>\n',
+    '    <div class="card-body">\n',
+    '      <h3><a href="%s">%s</a></h3>\n',
+    '      <div class="text-muted">%s</div>\n',
+    '    </div>\n',
+    '  </div>\n',
+    '</div>\n'),
+    pick_thumb(sp, html_file), sp, url, sp,
+    htmltools::htmlEscape(extract_title(file.path(docs_dir, html_file))))
+}, character(1))
+cards <- cards[!is.na(cards)]
+
+knitr::asis_output(paste0('<div class="grid">\n', paste(cards, collapse = "\n"), "\n</div>\n"))
+```

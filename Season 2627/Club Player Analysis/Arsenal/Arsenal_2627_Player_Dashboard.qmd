@@ -742,6 +742,369 @@ view_block(function(v) {
 })
 ```
 
+# Pressing
+
+```{r}
+#| include: false
+# ---- season pressing (AI pressing database, one row per press) --------------
+# Every press is matched to a game in each view by date + pressing team, so the
+# per-90 numbers only use minutes from games that have pressing data.
+press_file <- file.path(data_root, "Data Sets/AI Pressing", paste("Season", params$season), "Database",
+                        paste0("AI_Pressing_Season_", params$season, ".csv"))
+has_press <- file.exists(press_file)
+press_cols <- c("playerId", "Pressing Team", "Game_date", "x", "y", "Presses", "Successful_Presses", "Won_Possession",
+                "Counter_Press", "Group_Press", "High Value Presses", "Led to Shot", "Led to Goal", "Failed_Press",
+                "Conceeded_Shot", "Conceeded_Cross", "Conceeded_Free_Kick", "Threat Impact")
+if (has_press) {
+  press_raw <- readr::read_csv(press_file, col_select = any_of(press_cols), guess_max = 100000,
+                               show_col_types = FALSE, progress = FALSE) %>%
+    mutate(TeamName = normalise_team(`Pressing Team`),
+           Date = as.Date(as.character(Game_date), tryFormats = c("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"), optional = TRUE),
+           across(any_of(setdiff(press_cols, c("playerId", "Pressing Team", "Game_date"))), num0))
+}
+
+press_metric_def <- tribble(
+  ~Metric,                    ~higher_better, ~digits,
+  "PAdj presses",             TRUE,  2,
+  "Presses",                  TRUE,  2,
+  "Press success %",          TRUE,  1,
+  "Possession won",           TRUE,  2,
+  "Counter presses",          TRUE,  2,
+  "Group presses",            TRUE,  2,
+  "Attacking-third presses",  TRUE,  2,
+  "High value presses",       TRUE,  2,
+  "Led to shot",              TRUE,  2,
+  "Threat prevented (xT)",    TRUE,  3,
+  "Failed presses",           FALSE, 2,
+  "Conceded shot/cross/FK",   FALSE, 2)
+
+add_pressing <- function(v) {
+  if (!has_press) return(v)
+  # the view's team-games, keyed by date + team (a team plays once a day)
+  gd <- v$per_game %>% distinct(game_id, TeamName) %>%
+    mutate(Date = as.Date(sub("^.*\\| ", "", game_id), tryFormats = c("%d-%m-%Y", "%Y-%m-%d", "%d/%m/%Y"), optional = TRUE)) %>%
+    distinct(Date, TeamName, .keep_all = TRUE)
+  pr_all <- press_raw %>% inner_join(gd, by = c("Date", "TeamName"))
+  covered <- pr_all %>% distinct(game_id, TeamName)
+  if (!nrow(covered)) return(v)
+  pr <- pr_all %>% filter(!is.na(playerId), playerId != "Team pressure")
+  # possession share per team-game = share of the touches (as on the match dashboards)
+  poss <- v$per_game %>% group_by(game_id, TeamName) %>% summarise(T = sum(Touches), .groups = "drop") %>%
+    group_by(game_id) %>% mutate(Own = T / sum(T)) %>% ungroup() %>% select(game_id, TeamName, Own)
+  pg <- pr %>%
+    group_by(game_id, TeamName, playerId) %>%
+    summarise(Presses = sum(Presses), Successful = sum(Successful_Presses), Won = sum(Won_Possession),
+              Counter = sum(Counter_Press), Group = sum(Group_Press), AttThird = sum(coalesce(x >= 66.7, FALSE)),
+              HighValue = sum(`High Value Presses`), LedShot = sum(`Led to Shot`), LedGoal = sum(`Led to Goal`),
+              Failed = sum(Failed_Press), Conceded = sum(Conceeded_Shot + Conceeded_Cross + Conceeded_Free_Kick),
+              Threat = sum(`Threat Impact`), .groups = "drop") %>%
+    left_join(poss, by = c("game_id", "TeamName")) %>%
+    # possession-adjusted presses, as in the match dashboards' player tables
+    mutate(Own = pmin(pmax(coalesce(Own, 0.5), 0.05), 0.95), PAdj = Presses * Own^(1/3) / (1 - Own)^(1/3))
+  mins <- v$per_game %>% semi_join(covered, by = c("game_id", "TeamName")) %>%
+    group_by(TeamName, playerId) %>% summarise(Press_Mins = sum(Minutes), Press_Games = sum(Minutes > 0), .groups = "drop")
+  ps <- pg %>% group_by(TeamName, playerId) %>% summarise(across(c(Presses:Threat, PAdj), sum), .groups = "drop") %>%
+    right_join(mins, by = c("TeamName", "playerId")) %>%
+    mutate(across(c(Presses:Threat, PAdj), ~ coalesce(.x, 0))) %>%
+    left_join(player_role, by = c("TeamName", "playerId")) %>%
+    mutate(role = coalesce(role, "Midfielder")) %>%
+    filter(role != "Goalkeeper", Press_Mins > 0) %>%
+    mutate(role = factor(role, levels = c("Defender", "Midfielder", "Forward")))
+  pm <- ps %>%
+    transmute(TeamName, playerId, role, Press_Mins, Press_Games, Total = Presses,
+              # the rate first: `Presses` is redefined as a per-90 value on the next line
+              `Press success %` = pct(Successful, Presses),
+              `PAdj presses` = p90(PAdj, Press_Mins), `Presses` = p90(Presses, Press_Mins),
+              `Possession won` = p90(Won, Press_Mins),
+              `Counter presses` = p90(Counter, Press_Mins), `Group presses` = p90(Group, Press_Mins),
+              `Attacking-third presses` = p90(AttThird, Press_Mins), `High value presses` = p90(HighValue, Press_Mins),
+              `Led to shot` = p90(LedShot, Press_Mins), `Threat prevented (xT)` = p90(Threat, Press_Mins),
+              `Failed presses` = p90(Failed, Press_Mins), `Conceded shot/cross/FK` = p90(Conceded, Press_Mins)) %>%
+    pivot_longer(-c(TeamName, playerId, role, Press_Mins, Press_Games, Total), names_to = "Metric", values_to = "Value") %>%
+    left_join(press_metric_def, by = "Metric")
+  # league percentile: same role, enough minutes in games with pressing data
+  peers <- pm %>% filter(Press_Mins >= v$min_minutes, !is.na(Value))
+  pm <- pm %>% group_by(role, Metric) %>%
+    mutate(Percentile = vapply(seq_along(Value), function(i)
+      pct_rank(Value[i], peers$Value[peers$role == role[1] & peers$Metric == Metric[1]], higher_better[1]), numeric(1))) %>%
+    ungroup()
+  # squad rank: 1 = best in the squad among players with enough minutes
+  pm <- pm %>% group_by(Metric) %>%
+    mutate(Squad_Rank = {
+      ok <- TeamName == Match_Home & Press_Mins >= v$min_minutes & !is.na(Value)
+      r <- rep(NA_integer_, n())
+      sc <- ifelse(higher_better, -Value, Value)
+      r[ok] <- as.integer(rank(sc[ok], ties.method = "min"))
+      r }) %>% ungroup()
+  club_press <- pr_all %>% filter(TeamName == Match_Home)
+  v$press <- list(pm = pm, ps = ps, club_press = club_press,
+                  n_games = n_distinct(covered$game_id[covered$TeamName == Match_Home]),
+                  n_team_games = sum(v$team_games$game_id %in% covered$game_id),
+                  n_peers = peers %>% distinct(role, TeamName, playerId) %>% count(role),
+                  team_pressure = sum(club_press$playerId == "Team pressure", na.rm = TRUE))
+  v
+}
+views <- lapply(views, add_pressing)
+
+press_ok <- function(v) !is.null(v$press) && any(v$press$pm$TeamName == Match_Home)
+no_press <- function(v) p(class = "cv-note", paste0("No pressing data for ", Match_Home, " in ", v$label, " yet."))
+press_wide <- function(pm, what) pm %>% select(TeamName, playerId, Metric, all_of(what)) %>%
+  pivot_wider(names_from = Metric, values_from = all_of(what))
+role_short <- c(Defender = "DEF", Midfielder = "MID", Forward = "FWD")
+```
+
+## Row {height="130px"}
+
+```{r}
+#| content: valuebox
+#| title: Presses per game (all competitions)
+V1 <- views[[1]]
+val <- if (press_ok(V1)) round(nrow(V1$press$club_press) / max(1, V1$press$n_games), 1) else "-"
+list(icon = "lightning-charge", color = "primary", value = val)
+```
+
+```{r}
+#| content: valuebox
+#| title: Press success %
+val <- if (press_ok(V1)) paste0(round(100 * sum(V1$press$club_press$Successful_Presses) / nrow(V1$press$club_press)), "%") else "-"
+list(icon = "check2-circle", color = "primary", value = val)
+```
+
+```{r}
+#| content: valuebox
+#| title: Possession won by pressing per game
+val <- if (press_ok(V1)) round(sum(V1$press$club_press$Won_Possession) / max(1, V1$press$n_games), 1) else "-"
+list(icon = "arrow-repeat", color = "primary", value = val)
+```
+
+```{r}
+#| content: valuebox
+#| title: Top presser (PAdj presses per 90)
+top <- if (press_ok(V1)) V1$press$pm %>% filter(TeamName == Match_Home, Metric == "PAdj presses", Press_Mins >= V1$min_minutes) %>%
+  slice_max(Value, n = 1, with_ties = FALSE) else NULL
+val <- if (!is.null(top) && nrow(top)) paste0(short_name(top$playerId), " (", f1(top$Value), ")") else "-"
+list(icon = "person-arms-up", color = "primary", value = val)
+```
+
+## Row
+
+```{r}
+#| title: Squad Pressing (per 90; shading = league percentile against players in the same role)
+
+press_table <- function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  pm <- v$press$pm %>% filter(TeamName == Match_Home)
+  val <- press_wide(pm, "Value"); pc <- press_wide(pm, "Percentile"); rk <- press_wide(pm, "Squad_Rank")
+  base <- pm %>% distinct(playerId, role, Press_Games, Press_Mins, Total)
+  n_ranked <- sum(base$Press_Mins >= v$min_minutes)
+  tb <- base %>%
+    left_join(v$squad %>% select(playerId, Shirt), by = "playerId") %>%
+    left_join(val %>% select(-TeamName), by = "playerId") %>%
+    left_join(rk %>% select(playerId, Rank = `PAdj presses`), by = "playerId") %>%
+    left_join(pc %>% select(playerId, LgPct = `PAdj presses`), by = "playerId") %>%
+    transmute(Shirt, Player = playerId, Role = as.character(role), Games = Press_Games, Mins = round(Press_Mins),
+              Total, `Squad rank` = Rank, `League pct` = ifelse(Press_Mins >= v$min_minutes, LgPct, NA),
+              across(all_of(press_metric_def$Metric)))
+  mcols <- press_metric_def$Metric
+  defs <- c(
+    list(Player = colDef(minWidth = 160, sticky = "left", style = list(fontWeight = 600)),
+         Shirt = colDef(name = "#", width = 45), Role = colDef(minWidth = 100),
+         Games = colDef(width = 65), Mins = colDef(width = 65), Total = colDef(name = "Presses", width = 75),
+         `Squad rank` = colDef(width = 80, na = "-", align = "center",
+                               cell = function(value) if (is.na(value)) "-" else paste0(value, " / ", n_ranked)),
+         `League pct` = colDef(name = "League pct (PAdj)", width = 95, na = "-", align = "center",
+                               style = function(value) if (is.na(value)) list(color = "#999999") else pct_cell(value))),
+    setNames(lapply(mcols, function(cl) {
+      force(cl)
+      d <- press_metric_def$digits[press_metric_def$Metric == cl]
+      colDef(name = paste0(cl, ifelse(cl == "Press success %", "", " /90")), minWidth = 100, na = "-",
+             format = colFormat(digits = d),
+             style = function(value, index) pct_cell(pc[[cl]][match(tb$Player[index], pc$playerId)],
+                                                     tb$Mins[index] < v$min_minutes))
+    }), mcols))
+  div(class = "rt-wrap",
+    reactable(tb, columns = defs, searchable = TRUE, striped = TRUE, highlight = TRUE, compact = TRUE,
+              defaultPageSize = 40, defaultSorted = list(`Squad rank` = "asc"),
+              theme = reactableTheme(headerStyle = list(background = Color_Home, color = Color_Home_Text))),
+    p(class = "cv-note",
+      paste0(v$view_label, ". Pressing data for ", v$press$n_team_games, " of ", nrow(v$team_games),
+             " games; minutes and per-90 figures use only those games. Squad rank = position in the squad on PAdj presses per 90 among the ",
+             n_ranked, " players with ", v$min_minutes, "+ minutes. Shading = percentile against ", tolower(v$label),
+             " players in the same role with ", v$min_minutes, "+ minutes (darker = higher; for failed presses and conceded, fewer is better); grey text = too few minutes. ",
+             "Goalkeepers and presses the model could not give to a player ('Team pressure', ", v$press$team_pressure,
+             " for ", Match_Home, ") are left out.")))
+}
+view_block(press_table)
+```
+
+## Row
+
+```{r}
+#| title: Squad Ranking (PAdj presses per 90)
+
+squad_rank_plot <- function(v) {
+  d <- v$press$pm %>% filter(TeamName == Match_Home, Metric %in% c("PAdj presses", "Press success %")) %>%
+    select(playerId, role, Press_Mins, Metric, Value, Percentile, Squad_Rank) %>%
+    pivot_wider(names_from = Metric, values_from = c(Value, Percentile, Squad_Rank)) %>%
+    filter(Press_Mins >= v$min_minutes) %>%
+    arrange(`Value_PAdj presses`) %>%
+    mutate(Player = factor(playerId, levels = playerId),
+           lab = paste0("#", `Squad_Rank_PAdj presses`, " squad | ", `Percentile_PAdj presses`, " pct league | ",
+                        round(`Value_Press success %`), "% success"))
+  if (!nrow(d)) return(NULL)
+  xmax <- max(d$`Value_PAdj presses`, na.rm = TRUE)
+  ggplot(d, aes(`Value_PAdj presses`, Player)) +
+    geom_col(aes(fill = `Percentile_PAdj presses`), colour = "#454545", linewidth = 0.2, width = 0.75) +
+    geom_text(aes(label = f1(`Value_PAdj presses`)), hjust = 1.1, size = 2.3,
+              colour = ifelse(coalesce(d$`Percentile_PAdj presses`, 0) >= 70, Color_Home_Text, "black")) +
+    geom_text(aes(x = `Value_PAdj presses` + xmax * 0.01, label = lab), hjust = 0, size = 2.2, colour = "grey25") +
+    scale_fill_gradientn(colours = pct_cols, limits = c(0, 100), name = "League percentile (same role)") +
+    scale_x_continuous(expand = expansion(mult = c(0, 0.75))) +
+    facet_grid(factor(role_short[as.character(role)], levels = role_short) ~ ., scales = "free_y", space = "free_y") +
+    labs(title = paste0(Match_Home, ": Who Presses Most"),
+         subtitle = paste0(v$view_label, " | possession-adjusted presses per 90 | players with ", v$min_minutes, "+ minutes"),
+         x = "PAdj presses per 90", y = NULL, caption = My_caption) +
+    theme_pp() +
+    theme(panel.grid.major.y = element_blank(), axis.text.y = element_text(size = 7),
+          strip.text = element_text(face = "bold", colour = Color_Home_Text),
+          strip.background = element_rect(fill = Color_Home, colour = NA))
+}
+view_block(function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  n <- sum(v$press$pm$TeamName == Match_Home & v$press$pm$Metric == "PAdj presses" & v$press$pm$Press_Mins >= v$min_minutes)
+  img_tag(tryCatch(save_fig(squad_rank_plot(v), paste0("press-squad-", v$id), 10, max(4, 1.2 + 0.28 * n), dpi = 140),
+                   error = function(e) NA))
+})
+```
+
+```{r}
+#| title: Where the Squad Ranks in the League
+
+league_strip_plot <- function(v) {
+  d <- v$press$pm %>% filter(Metric == "PAdj presses", Press_Mins >= v$min_minutes, !is.na(Value)) %>%
+    group_by(role) %>% mutate(League_Rank = rank(-Value, ties.method = "min"), N = n()) %>% ungroup() %>%
+    mutate(Club = TeamName == Match_Home, Role = factor(role_short[as.character(role)], levels = role_short))
+  club <- d %>% filter(Club) %>% mutate(lab = paste0(short_name(playerId), " (", League_Rank, "/", N, ")"))
+  set.seed(7)
+  ggplot(d, aes(Value, Role)) +
+    geom_boxplot(width = 0.45, outlier.shape = NA, fill = "grey95", colour = "grey70") +
+    geom_jitter(data = d %>% filter(!Club), height = 0.18, width = 0, size = 0.9, alpha = 0.35, colour = "grey45") +
+    geom_point(data = club, size = 2.6, shape = 21, fill = Color_Home, colour = "black") +
+    ggrepel::geom_text_repel(data = club, aes(label = lab), size = 2.3, max.overlaps = 30, min.segment.length = 0,
+                             box.padding = 0.35, segment.colour = "grey40", seed = 7) +
+    labs(title = paste0(Match_Home, " Pressers Against the League"),
+         subtitle = paste0(v$view_label, " | PAdj presses per 90, every ", tolower(v$label), " player with ", v$min_minutes,
+                           "+ minutes; label = rank in role (1 = most)"),
+         x = "PAdj presses per 90", y = NULL, caption = My_caption) +
+    theme_pp() + theme(panel.grid.major.y = element_blank(), axis.text.y = element_text(size = 8, face = "bold"))
+}
+view_block(function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  img_tag(tryCatch(save_fig(league_strip_plot(v), paste0("press-league-", v$id), 10, 6, dpi = 140), error = function(e) NA))
+})
+```
+
+## Row
+
+```{r}
+#| title: Volume vs Success
+
+volume_success_plot <- function(v) {
+  d <- v$press$pm %>% filter(Metric %in% c("PAdj presses", "Press success %"), Press_Mins >= v$min_minutes) %>%
+    select(TeamName, playerId, role, Metric, Value) %>% pivot_wider(names_from = Metric, values_from = Value) %>%
+    filter(!is.na(`PAdj presses`), !is.na(`Press success %`)) %>%
+    mutate(Club = TeamName == Match_Home)
+  mx <- median(d$`PAdj presses`); my <- median(d$`Press success %`)
+  ggplot(d, aes(`PAdj presses`, `Press success %`)) +
+    geom_vline(xintercept = mx, linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    geom_hline(yintercept = my, linetype = "dashed", colour = "grey60", linewidth = 0.3) +
+    geom_point(data = d %>% filter(!Club), colour = "grey60", alpha = 0.35, size = 1) +
+    geom_point(data = d %>% filter(Club), shape = 21, fill = Color_Home, colour = "black", size = 2.6) +
+    ggrepel::geom_text_repel(data = d %>% filter(Club), aes(label = short_name(playerId)), size = 2.3,
+                             max.overlaps = 30, seed = 7, segment.colour = "grey40") +
+    annotate("text", x = Inf, y = Inf, label = "presses a lot, wins it", hjust = 1.05, vjust = 1.5, size = 2.4, colour = "grey35") +
+    annotate("text", x = -Inf, y = -Inf, label = "presses less, wins it less", hjust = -0.05, vjust = -0.8, size = 2.4, colour = "grey35") +
+    labs(title = "Press Volume vs Press Success",
+         subtitle = paste0(v$view_label, " | every outfield player with ", v$min_minutes, "+ minutes; dashed lines = league medians"),
+         x = "PAdj presses per 90", y = "Press success %", caption = My_caption) +
+    theme_pp()
+}
+view_block(function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  img_tag(tryCatch(save_fig(volume_success_plot(v), paste0("press-scatter-", v$id), 8, 6, dpi = 140), error = function(e) NA))
+})
+```
+
+```{r}
+#| title: Where the Squad Presses
+
+press_map <- function(v) {
+  dates <- v$team_games$Date
+  d <- press_raw %>% filter(TeamName == Match_Home, Date %in% dates, !is.na(x), !is.na(y))
+  thirds <- d %>% mutate(Third = cut(x, c(-Inf, 33.3, 66.7, Inf), labels = c("Defensive third", "Middle third", "Attacking third"))) %>%
+    count(Third) %>% mutate(share = round(100 * n / sum(n)))
+  ggplot(d, aes(x, y)) +
+    annotate_pitch(dimensions = pitch_opta, fill = "#E5E5E5", colour = "#454545") + theme_pitch() +
+    stat_density_2d(aes(fill = after_stat(level)), geom = "polygon", alpha = 0.6, bins = 10) +
+    scale_fill_gradient(low = "#FFFFFF", high = Color_Home, guide = "none") +
+    annotate("text", x = c(16.7, 50, 83.3), y = -4, size = 2.6, fontface = "bold",
+             label = paste0(thirds$share[match(c("Defensive third", "Middle third", "Attacking third"), thirds$Third)], "%")) +
+    coord_flip(xlim = c(0, 100), ylim = c(104, -6)) +
+    labs(title = paste0(Match_Home, ": Where the Presses Happen"),
+         subtitle = paste0(v$view_label, " | ", format(nrow(d), big.mark = ","), " presses, attacking upwards; % = share in each third"),
+         caption = My_caption) +
+    theme_pp() + theme(axis.text = element_blank(), axis.title = element_blank(), panel.grid = element_blank())
+}
+view_block(function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  img_tag(tryCatch(save_fig(press_map(v), paste0("press-map-", v$id), 6, 7, dpi = 140), error = function(e) NA))
+})
+```
+
+## Row
+
+```{r}
+#| title: League Pressing Table (every outfield player; search a name or club, filter, sort)
+
+league_press_table <- function(v) {
+  if (!press_ok(v)) return(no_press(v))
+  pm <- v$press$pm %>% filter(Press_Mins >= v$min_minutes)
+  val <- press_wide(pm, "Value"); pc <- press_wide(pm, "Percentile")
+  lk <- pm %>% filter(Metric == "PAdj presses") %>% group_by(role) %>%
+    mutate(`Role rank` = rank(-Value, ties.method = "min")) %>% ungroup() %>% select(TeamName, playerId, `Role rank`)
+  lt <- pm %>% distinct(TeamName, playerId, role, Press_Mins, Total) %>%
+    left_join(lk, by = c("TeamName", "playerId")) %>%
+    left_join(val, by = c("TeamName", "playerId")) %>%
+    transmute(Player = playerId, Club = TeamName, Role = as.character(role), Mins = round(Press_Mins),
+              `Role rank`, Total, across(all_of(press_metric_def$Metric)))
+  key <- paste(lt$Player, lt$Club); pkey <- paste(pc$playerId, pc$TeamName)
+  mcols <- press_metric_def$Metric
+  defs <- c(
+    list(Player = colDef(minWidth = 160, sticky = "left", style = function(value, index)
+           if (lt$Club[index] == Match_Home) list(fontWeight = 700, color = Color_Home) else NULL),
+         Club = colDef(minWidth = 130, filterable = TRUE), Role = colDef(minWidth = 100, filterable = TRUE),
+         Mins = colDef(width = 65), `Role rank` = colDef(name = "Rank in role (PAdj)", width = 95, align = "center"),
+         Total = colDef(name = "Presses", width = 75)),
+    setNames(lapply(mcols, function(cl) {
+      force(cl)
+      d <- press_metric_def$digits[press_metric_def$Metric == cl]
+      colDef(name = paste0(cl, ifelse(cl == "Press success %", "", " /90")), minWidth = 100, na = "-",
+             format = colFormat(digits = d),
+             style = function(value, index) { p <- pc[[cl]][match(key[index], pkey)]; if (is.na(p)) NULL else pct_cell(p) })
+    }), mcols))
+  div(class = "rt-wrap",
+    reactable(lt, columns = defs, searchable = TRUE, striped = TRUE, highlight = TRUE, compact = TRUE,
+              defaultPageSize = 25, defaultSorted = list(`PAdj presses` = "desc"),
+              theme = reactableTheme(headerStyle = list(background = Color_Home, color = Color_Home_Text))),
+    p(class = "cv-note",
+      paste0(v$label, ": outfield players with ", v$min_minutes, "+ minutes in games with pressing data (", v$n_teams,
+             " clubs). Rank in role = position among players in the same role on PAdj presses per 90. ",
+             "Shading = percentile within the role. ", Match_Home, " players in bold.")))
+}
+view_block(league_press_table)
+```
+
+
 # Player Finder
 
 ## Row
@@ -797,6 +1160,7 @@ view_block(finder_table)
 - **Per 90** = total / minutes x 90. **Percentiles** compare a player with every player in the same role (Goalkeeper, Defender, Midfielder, Forward; the role a player is listed in most) who has enough minutes in that view (a quarter of the most games any club has played there, at least 90 minutes). 50 = median; for ball losses and fouls lower is better, so a high percentile means fewer. Shading runs from pale grey (low) to the club colour (high).
 - **Goals** leave out own goals. **xG / NPxG / xGOT** are FotMob's, joined to the Opta events. **xA** and **EPV added** are the pipeline's (EPV added counts successful actions only).
 - **Goals prevented** (goalkeepers) = xGOT of shots on target faced while on the pitch minus goals conceded from them (own goals left out). **Save %** = shots on target faced that were not goals.
+- **Pressing** comes from the AI pressing model (one row per press; `AI_Pressing_Season_<season>.csv`). A press is an opponent action made under pressure from a defender close by in time and space. Presses are matched to each view's games by date and team, and per-90 figures use only minutes from games with pressing data. **PAdj presses** = presses x cube root of own possession / cube root of opponent possession (possession = share of touches in that game), so players in teams with more of the ball are not penalised for having fewer chances to press. **Press success %** = successful presses / presses. **Possession won** = the press won the ball (the pressing team had the next controlled action within 4 s, or the player was dispossessed). **Counter presses** = within 4 s of losing the ball. **Group presses** = two or more players pressing together. **Attacking-third presses** = in the opponent's third. **High value presses** = won the ball or led to a shot. **Led to shot** = a shot within 8 s of winning the ball. **Threat prevented (xT)** = the drop in the opponent's expected threat caused by the press. **Failed presses** (presser beaten, or the opponent kept the ball and played forward) and **conceded shot/cross/FK** (within 8 s of a failed press): fewer is better. **Squad rank** = position in the squad on PAdj presses per 90 among players with enough minutes; **league percentile / rank in role** compare with every outfield player in the same role and view with enough minutes. Goalkeepers, and presses not given to a player ("Team pressure"), are left out.
 - **Passing pairs**: a completed pass where the next action in the data is by a team-mate is counted as a pass to that team-mate.
 - Data: Opta (WhoScored), FotMob shots. Built by the Under Pressure pipeline.
 :::
